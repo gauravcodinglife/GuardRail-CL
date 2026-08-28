@@ -21,11 +21,19 @@ const eventStore = require("./eventStore");
 const { handleWebhookEvent } = require("./webhookHandler");
 const pipelineCheck = require("./pipelineCheck");
 const gitlab = require("./gitlabClient");
+const llm = require("./llmClient");
 
 const app = express();
 const PORT = process.env.PORT || 4000;
 
-app.use(cors({ origin: true, credentials: true }));
+// `origin: true` (reflect whatever Origin the request sends) is a real
+// exposure here specifically: the personal-token connection below is a
+// single, in-memory, process-wide value (not per-session), so combined
+// with `credentials: true`, any page open in the same browser could
+// otherwise call this API cross-origin and use it -- read pipeline data,
+// or worse, open real PRs -- on the strength of the CORS reflection alone.
+// Locking origin down to the actual frontend closes that off.
+app.use(cors({ origin: process.env.FRONTEND_URL || "http://localhost:3000", credentials: true }));
 // Captures the raw request bytes alongside the parsed body -- the webhook
 // route needs the raw bytes to verify GitHub's HMAC signature.
 app.use(express.json({ verify: (req, _res, buf) => { req.rawBody = buf; } }));
@@ -209,6 +217,33 @@ app.post("/api/gitlab/disconnect", (req, res) => {
   res.json({ connected: false });
 });
 
+// ---------- Optional bring-your-own AI key ----------
+// Default is the local Ollama model (no key, no cost) -- connecting a key
+// here for Anthropic/OpenAI/Gemini overrides it for every "Generate fix" /
+// "Suggest a fix" call for the rest of this server session. Same
+// memory-only pattern as the GitHub/GitLab tokens above: verified on
+// connect, never written to disk, cleared on disconnect (falls straight
+// back to Ollama).
+
+app.get("/api/ai/status", (req, res) => {
+  res.json(llm.getUserKeyStatus());
+});
+
+app.post("/api/ai/connect", async (req, res) => {
+  const { provider, apiKey } = req.body;
+  try {
+    const result = await llm.setUserKey(provider, apiKey);
+    res.json(result);
+  } catch (err) {
+    res.status(401).json({ error: err.message || "Couldn't connect with that key." });
+  }
+});
+
+app.post("/api/ai/disconnect", (req, res) => {
+  llm.clearUserKey();
+  res.json({ connected: false });
+});
+
 // ---------- Unified pipeline feed (GitHub + GitLab, whichever is connected) ----------
 
 // Checks the most recently updated repos/projects on every connected
@@ -238,12 +273,16 @@ function providerClient(provider) {
   return { client: pipelineCheck, token: getConnectedToken() };
 }
 
-// Only ever called for changesets already classified data-plane-only.
-// Proposes fixes with the LLM and returns them for review -- does not
-// write to the repo. Dispatches to whichever provider the feed entry came
-// from (GitHub owner/repo pair, or GitLab's URL-encoded project path).
+// Called for both auto-mergeable (data-plane) AND escalated (control-plane)
+// changesets -- data-plane fixes go straight to "Open PR", control-plane
+// ones land in the Review Queue for a human to approve or reject. Proposes
+// fixes with the LLM and returns them for review -- does not write to the
+// repo. Dispatches to whichever provider the feed entry came from (GitHub
+// owner/repo pair, or GitLab's URL-encoded project path). Logs a
+// classified/pending-review event so the Audit Log has real history even
+// outside the webhook path.
 app.post("/api/pipeline/generate-fix", async (req, res) => {
-  const { provider, repo, headSha, files, failedJob, logExcerpt } = req.body;
+  const { provider, repo, headSha, files, failedJob, logExcerpt, verdict, risk, workflowPath } = req.body;
   const { client, token } = providerClient(provider);
   if (!token) return res.status(401).json({ error: `Connect ${provider === "gitlab" ? "GitLab" : "GitHub"} first.` });
   if (!headSha || !Array.isArray(files) || files.length === 0) {
@@ -251,18 +290,57 @@ app.post("/api/pipeline/generate-fix", async (req, res) => {
   }
 
   try {
-    const fixes =
+    const { fixes, skipped } =
       provider === "gitlab"
         ? await client.generateFixes(token, encodeURIComponent(repo), { headSha, files, failedJob, logExcerpt })
         : await (() => {
             const parsed = parseRepo(repo);
             if (!parsed) throw new Error("Provide a repo as `owner/name`.");
-            return client.generateFixes(token, parsed.owner, parsed.name, { headSha, files, failedJob, logExcerpt });
+            return client.generateFixes(token, parsed.owner, parsed.name, { headSha, files, failedJob, logExcerpt, workflowPath });
           })();
+
     if (fixes.length === 0) {
-      return res.status(502).json({ error: "The LLM didn't produce a usable fix for any of these files." });
+      // Two different reasons land here, and they need different messages:
+      // every file got skipped as unrelated to the failure (a targeting
+      // problem, not a model quality one -- suggesting a better key won't
+      // help), vs. the model ran against relevant files and still came up
+      // empty (where it might).
+      if (skipped.length === files.length) {
+        return res.status(502).json({
+          error:
+            "None of the changed files in this changeset appear related to the failure in the log above -- the actual cause looks like it's somewhere else in the repo. No fix could be generated.",
+          skipped,
+        });
+      }
+      const usingOwnKey = llm.getUserKeyStatus().connected;
+      return res.status(502).json({
+        error: usingOwnKey
+          ? "The connected AI key didn't produce a usable fix for any of these files -- the failure may not actually be in these files (see the log excerpt), or the change needed is more than a same-file edit."
+          : "The free local model didn't produce a usable fix for any of these files. Small local models often can't handle this well -- connect your own AI key (Anthropic, OpenAI, Gemini, or Grok) on the Connect tab for better results.",
+        suggestOwnKey: !usingOwnKey,
+        skipped,
+      });
     }
-    res.json({ fixes });
+
+    const isEscalated = verdict === "ESCALATE_TO_HUMAN";
+    // A real one-line description of what changed, not a fabricated AI
+    // summary -- the LLM only returns raw file content, it was never asked
+    // for a title, so this is built from the actual fixed files instead.
+    const summary =
+      fixes.length === 1
+        ? `Suggested fix for ${fixes[0].file.split("/").pop()}`
+        : `Suggested fixes for ${fixes.length} files (${fixes.map((f) => f.file.split("/").pop()).join(", ")})`;
+    const event = eventStore.addEvent({
+      repo,
+      provider,
+      verdict: verdict || null,
+      risk: typeof risk === "number" ? risk : null,
+      status: isEscalated ? "pending_review" : "fix_proposed",
+      summary,
+      files: files.map((f) => ({ file: f })),
+    });
+
+    res.json({ fixes, skipped, eventId: event.id });
   } catch (err) {
     const status = err.code === "LLM_NOT_CONFIGURED" ? 503 : 502;
     res.status(status).json({ error: err.message || "Failed to generate a fix." });
@@ -270,10 +348,13 @@ app.post("/api/pipeline/generate-fix", async (req, res) => {
 });
 
 // The one write path here: pushes the reviewed fixes to a new branch and
-// opens a draft PR (GitHub) or merge request (GitLab). Only reached after a
-// human has seen the before/after in the dashboard and clicked to proceed.
+// opens a draft PR (GitHub) or merge request (GitLab). Reached either
+// automatically (data-plane, humanApproved=false) or from the Review
+// Queue's "Approve & open PR" action on a control-plane fix
+// (humanApproved=true) -- either way, only after a human has seen the
+// before/after diff.
 app.post("/api/pipeline/apply-fix", async (req, res) => {
-  const { provider, repo, baseBranch, headSha, runUrl, fixes } = req.body;
+  const { provider, repo, baseBranch, headSha, runUrl, fixes, humanApproved, eventId } = req.body;
   const { client, token } = providerClient(provider);
   if (!token) return res.status(401).json({ error: `Connect ${provider === "gitlab" ? "GitLab" : "GitHub"} first.` });
   if (!baseBranch || !headSha || !Array.isArray(fixes) || fixes.length === 0) {
@@ -283,16 +364,32 @@ app.post("/api/pipeline/apply-fix", async (req, res) => {
   try {
     const result =
       provider === "gitlab"
-        ? await client.applyFixes(token, encodeURIComponent(repo), { baseBranch, headSha, runUrl, fixes })
+        ? await client.applyFixes(token, encodeURIComponent(repo), { baseBranch, headSha, runUrl, fixes, humanApproved })
         : await (() => {
             const parsed = parseRepo(repo);
             if (!parsed) throw new Error("Provide a repo as `owner/name`.");
-            return client.applyFixes(token, parsed.owner, parsed.name, { baseBranch, headSha, runUrl, fixes });
+            return client.applyFixes(token, parsed.owner, parsed.name, { baseBranch, headSha, runUrl, fixes, humanApproved });
           })();
+
+    if (eventId) {
+      eventStore.updateEvent(eventId, { status: humanApproved ? "approved" : "auto_pr", prUrl: result.prUrl });
+    }
+
     res.json(result);
   } catch (err) {
     res.status(502).json({ error: err.message || "Failed to open the pull/merge request." });
   }
+});
+
+// Review Queue's "Reject" action -- no repo write, just records that a
+// human looked at this control-plane suggestion and declined it, so it
+// shows up in the Audit Log instead of silently vanishing.
+app.post("/api/pipeline/reject-fix", (req, res) => {
+  const { eventId } = req.body;
+  if (!eventId) return res.status(400).json({ error: "Provide `eventId`." });
+  const updated = eventStore.updateEvent(eventId, { status: "rejected" });
+  if (!updated) return res.status(404).json({ error: "No matching event to reject." });
+  res.json(updated);
 });
 
 // ---------- Login (GitHub OAuth gates the dashboard) ----------
@@ -314,7 +411,7 @@ app.get("/auth/github/callback", async (req, res) => {
   try {
     const user = await githubApp.exchangeCodeForUser(code);
     req.session.user = user;
-    res.redirect((process.env.FRONTEND_URL || "http://localhost:5173") + "/dashboard");
+    res.redirect((process.env.FRONTEND_URL || "http://localhost:3000") + "/dashboard");
   } catch (err) {
     res.status(502).send(`Login failed: ${err.message}`);
   }

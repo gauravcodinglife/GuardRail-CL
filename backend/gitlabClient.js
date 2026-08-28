@@ -216,23 +216,54 @@ already cleared as safe to auto-fix (no CI config, secrets, or approval gates
 ${currentContent}
 ---
 
+Change only what's necessary to fix the failure above. Keep every other line
+byte-for-byte identical -- same indentation, same spacing, same line breaks,
+same quoting style. Do not reformat, re-indent, reorder keys, or rewrap lines
+you aren't fixing, even if you think it looks nicer: this file is about to be
+shown as a diff, and reformatting unrelated lines makes the whole file look
+changed instead of the one real fix.
+
 Return ONLY the full corrected content of this file, with no explanation, no
 markdown code fences, and no commentary -- just the raw file content a patch
 tool could write straight to disk.`;
 }
 
+// Same reasoning as pipelineCheck.js's GitHub version: don't spend an LLM
+// call asking it to "fix" a file the failure log never even mentions --
+// GitLab CI configs are usually one file already in `files` when relevant,
+// so there's no separate workflow-fallback step here.
+function extractLogKeywords(logExcerpt) {
+  if (!logExcerpt) return [];
+  const matches = logExcerpt.match(/\b[A-Z][A-Z0-9_]{3,}\b|[\w.-]+\.\w{2,4}\b/g) || [];
+  return [...new Set(matches)].slice(0, 20);
+}
+
+function fileLooksRelevant(content, filePath, keywords) {
+  if (keywords.length === 0) return true;
+  const haystack = (filePath + "\n" + content).toLowerCase();
+  return keywords.some((k) => haystack.includes(k.toLowerCase()));
+}
+
 async function generateFixes(token, projectId, { headSha, files, failedJob, logExcerpt }) {
+  const keywords = extractLogKeywords(logExcerpt);
   const fixes = [];
+  const skipped = [];
   for (const filePath of files) {
     const before = await getFileContent(token, projectId, filePath, headSha);
     if (before === null) continue;
 
-    const after = await llm.complete(buildFixPrompt(filePath, before, failedJob, logExcerpt));
+    if (!fileLooksRelevant(before, filePath, keywords)) {
+      skipped.push({ file: filePath, reason: "Doesn't appear related to the failure above -- no fix generated for it." });
+      continue;
+    }
+
+    const raw = await llm.complete(buildFixPrompt(filePath, before, failedJob, logExcerpt));
+    const after = raw ? raw.replace(/\r\n/g, "\n") : raw;
     if (!after || after === before) continue;
 
     fixes.push({ file: filePath, before, after });
   }
-  return fixes;
+  return { fixes, skipped };
 }
 
 async function applyFixes(token, projectId, { baseBranch, headSha, runUrl, fixes }) {

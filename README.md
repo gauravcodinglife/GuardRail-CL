@@ -5,14 +5,17 @@ classifies every changed file as **data-plane** (application/test code —
 safe to auto-fix) or **control-plane** (workflow YAML, secrets, approval
 gates — always needs a human), using a plain, readable `policy.yaml` — not
 a learned model. If the whole changeset is data-plane, it can generate a
-fix and open the PR/MR itself. If anything is control-plane, it still
-generates a suggested fix, but a human has to review and apply it.
+fix and open the PR/MR itself. If anything is control-plane, the fix still
+gets generated, but it sits in a **Review Queue** until a human approves
+or rejects it — GuardRail-CI never ships a control-plane change on its own.
 
 This repo has two parts:
 
-1. **`backend/`** — Express API: the classifier, a real GitHub MCP client,
-   a GitLab REST client, a local-LLM fix-suggestion client, and (a
-   separate, optional path) a full GitHub App/webhook/auto-PR pipeline.
+1. **`backend/`** — Express API: the classifier, risk scorer, a real
+   GitHub MCP client, a GitLab REST client, a pluggable LLM fix-suggestion
+   client (local Ollama by default, or your own Anthropic/OpenAI/
+   Gemini/Grok key), and (a separate, optional path) a full GitHub
+   App/webhook/auto-PR pipeline.
 2. **`frontend/`** — React/Vite site: a marketing landing page plus `/tool`,
    an interactive dashboard that actually connects to your GitHub/GitLab
    account and does the work described above.
@@ -22,47 +25,101 @@ This repo has two parts:
 Everything under **`/tool`** works today with nothing but a personal
 access token — no GitHub App registration, no webhook tunnel, no OAuth.
 
-- **Connect** — paste a GitHub and/or GitLab personal access token.
-  Verified against the provider's API on connect; kept in memory only for
-  the life of the backend process, never written to disk.
-- **Check pipeline** — automatically checks your most recently updated
-  repos/projects on every connected provider for a failing run (polls
-  every 30s in the background, plus a manual **Refresh**). For each
-  failure it shows:
-  - which job/step failed and a short log excerpt (why it failed, in red)
-  - the changed files, classified data-plane vs control-plane
-  - **low risk (data-plane)** → a "Generate fix" button that calls a local
-    LLM, shows the fix as a small red/green diff (with an **Edit** button
-    to hand-tweak it), then **"Open PR/MR with this fix"** — GuardRail-CI
-    pushes a branch and opens the PR (GitHub) or MR (GitLab) itself
-  - **high risk (control-plane)** → "Suggest a fix" runs the same LLM
-    call and shows the same diff, but there's no PR/MR button — only
-    "Copy suggested code." A human has to apply it themselves.
-  - if a repo that was failing now has a passing run, it shows up as a
-    green **"Fixed"** card instead of just silently disappearing.
 - **Overview** — a small dashboard over the same data: connection count,
   repos currently failing, auto-fixable vs escalated counts, a donut
   chart of the split, a bar list of failing repos, and a recent-failures
   table.
-- **Activity & policy** — the raw event log plus an in-browser
-  `policy.yaml` editor (validates YAML before saving; restart the backend
-  to pick up the change, since policy is loaded once at startup).
+- **Connect** — paste a GitHub and/or GitLab personal access token.
+  Verified against the provider's API on connect; kept in memory only for
+  the life of the backend process, never written to disk. An optional
+  **AI provider** card lives here too — see below.
+- **Check pipeline** — automatically checks your most recently updated
+  repos/projects on every connected provider for a failing run (polls
+  every 30s in the background, plus a manual **Refresh**). For each
+  failure it shows:
+  - which job/step failed and a **log excerpt anchored on GitHub's own
+    `##[error]` annotation** — the exact point a step failed, not just
+    the tail of the whole job log (which is usually dominated by
+    unrelated Post-job cleanup output that runs afterward regardless of
+    outcome)
+  - a **risk score** (0–1) alongside the data-plane/control-plane verdict
+    — a deterministic keyword rubric (secrets/IAM ≈ 1.0, Dockerfile ≈
+    0.91, workflow files ≈ 0.79, data-plane ≈ 0.15), not a learned model,
+    same philosophy as the classifier itself
+  - the changed files, classified data-plane vs control-plane, shown as
+    a folder breadcrumb rather than a flat path
+  - whether the responsible workflow **auto-re-runs on push/PR**, or
+    needs a **manual `workflow_dispatch`** — parsed from the workflow's
+    own `on:` config and shown up front, before you even generate a fix
+  - **low risk (data-plane)** → "Generate fix" → a small red/green diff
+    (with an **Edit** button) → **"Open PR/MR with this fix"**
+  - **high risk (control-plane)** → "Suggest a fix" runs the same flow,
+    but the actual approve/ship decision happens in the Review Queue
+  - if a repo that was failing now has a passing run, it shows up as a
+    green **"Fixed"** card instead of just silently disappearing
+- **Review Queue** — every control-plane-flagged fix in one place: risk
+  score, the policy rule it matched, the diff, and **Approve & open PR**
+  / **Reject**. This is the only path a control-plane change can ship
+  through — a human has to click Approve, every time.
+- **Audit Log** — every classification decision `classifyChangeset()`
+  made, as a real filterable table (search by repo/path/summary, filter
+  by Auto-PR/Pending/Approved/Rejected), backed by an event log that both
+  the `/tool` flow and the webhook path write to. Also has the
+  in-browser `policy.yaml` editor (validates YAML before saving; restart
+  the backend to pick up the change, since policy is loaded once at
+  startup).
+
+### Fix generation only targets files that are actually relevant
+
+Early on, "Generate fix" / "Suggest a fix" asked the LLM to fix *every*
+changed file against the *same* failure log — including files that had
+nothing to do with the failure (a workflow YAML sitting next to an
+unrelated test change, say). That wastes a call and risks a
+confidently-wrong edit. Now:
+
+- Files the log excerpt doesn't even mention are skipped, with the reason
+  shown ("Doesn't appear related to the failure above").
+- If *none* of the changed files look relevant but the workflow that
+  actually ran does mention something from the log (a missing secret or
+  env var, say) — even if that workflow file wasn't part of the commit —
+  it's tried too. This is the "go find the actual right file" behavior:
+  a failure like a missing `DOCKER_USERNAME` is usually a workflow-file
+  problem, not a problem in whatever test file happened to be in the same
+  commit.
 
 ### The LLM behind "Generate fix" / "Suggest a fix"
 
-Wired to a **local TinyLlama model served by Ollama**, not a hosted API —
-see `backend/llmClient.js`. To make it work:
+Defaults to a **local model served by Ollama** — free, private, no API
+key (see `backend/llmClient.js`):
 
 ```bash
 # install Ollama: https://ollama.com
-ollama pull tinyllama
-ollama serve   # usually already running as a background service
+ollama pull qwen2.5-coder:1.5b   # default -- small but code-aware
+ollama serve                      # usually already running as a background service
 ```
 
-`OLLAMA_HOST` / `OLLAMA_MODEL` in `backend/.env` let you point at a
-different host or model if TinyLlama runs elsewhere. Without Ollama
-reachable, "Generate fix"/"Suggest a fix" fails with a clear error instead
-of silently doing nothing.
+`OLLAMA_HOST` / `OLLAMA_MODEL` in `backend/.env` point at a different
+host or model (e.g. `tinyllama` for something even smaller/faster, at a
+real quality cost — it frequently produces unusable output). Without
+Ollama reachable, "Generate fix"/"Suggest a fix" fails with a clear error
+instead of silently doing nothing.
+
+**Bring your own key.** A small local model has real limits. On
+Connect → **AI provider**, paste a key for **Anthropic, OpenAI, Gemini,
+or Grok** — verified live against that provider on connect, kept in
+memory only, same pattern as the GitHub/GitLab tokens. Once connected it
+overrides Ollama for every fix generation; disconnecting falls straight
+back to the local model. If a fix generation still comes up empty while
+still on the local model, the UI says so and links straight to Connect
+instead of just dead-ending.
+
+Every provider's raw output also goes through the same cleanup pass
+(`cleanResponse()` in `llmClient.js`): strips markdown code fences and
+chatty preambles/sign-offs a model tacks on despite being told not to,
+and the fix prompt itself explicitly tells the model to preserve
+unrelated lines byte-for-byte — otherwise a model that reformats
+whitespace while making its one real edit makes the whole file look
+changed in the diff, not just the fix.
 
 ## The separate, optional path: GitHub App + webhooks + auto-PR
 
@@ -70,7 +127,7 @@ This is older code (`githubApp.js`, `webhookHandler.js`, `fixProposal.js`,
 `escalate.js`) for a fully automatic, event-driven pipeline: install a
 GitHub App on a repo, and a real CI failure triggers a webhook →
 classify → draft PR (data-plane, via `fixProposal.js`, which calls
-Anthropic — separate from the TinyLlama path above) or an escalation
+Anthropic — separate from the `/tool` LLM path above) or an escalation
 Issue (control-plane) — with no one needing to open `/tool` at all. It
 also gates the login-only `/dashboard` route. None of this is required
 for the `/tool` flow described above; it needs its own setup (see
@@ -84,30 +141,31 @@ guardrail-ci-site/
 ├── README.md
 ├── backend/
 │   ├── server.js              All routes — see below
-│   ├── classify.js            The classifier: policy.yaml matcher + changeset verdict
+│   ├── classify.js            Classifier: policy.yaml matcher + changeset verdict + risk score
 │   ├── policy/policy.yaml     The declarative rule set every stage reads
 │   ├── cli.js                 Standalone classifier CLI (works on any git diff, no server needed)
 │   ├── mcpGithubClient.js     Real GitHub MCP client — connect/status/CI-file scan for /tool
-│   ├── pipelineCheck.js       GitHub: list repos, find failing runs, generate/apply fixes
+│   ├── pipelineCheck.js       GitHub: list repos, find failing runs, generate/apply fixes, trigger detection
 │   ├── gitlabClient.js        GitLab: same shape as pipelineCheck.js, plain REST + PRIVATE-TOKEN
-│   ├── llmClient.js           TinyLlama-via-Ollama client used by both of the above
+│   ├── llmClient.js           Pluggable LLM client: Ollama by default, or a connected user key
 │   ├── automationClient.js    Octokit wrapper used by the GitHub App webhook path
 │   ├── githubApp.js           GitHub App JWT auth, installation tokens, OAuth, webhook signatures
 │   ├── webhookHandler.js      Turns a workflow_run webhook into a classified, stored event
 │   ├── fixProposal.js         Webhook path's LLM patch generation + draft PR (uses Anthropic)
 │   ├── escalate.js            Webhook path's Issue creation, no code touched
-│   ├── eventStore.js          JSON-file event log (see note below)
+│   ├── eventStore.js          JSON-file event log (see note below) -- backs the Audit Log
 │   └── data/                  papers.json (site content) + events.json (created on first event)
 └── frontend/
     └── src/
         ├── App.jsx             Routes: "/", "/tool", "/login", "/dashboard"
         ├── styles.css          The whole site's styling — burgundy/wine theme, single stylesheet
         ├── components/         Icons, Navbar, Hero, FAQ accordion, papers/architecture sections,
-        │                       DonutChart, DashboardContent, etc.
+        │                       DonutChart, DashboardContent (Audit Log + policy editor),
+        │                       FilePathBreadcrumb, etc.
         ├── lib/patchHunks.js   Turns a before/after file pair into small git-diff-style hunks
         └── pages/
             ├── LandingPage.jsx  Marketing site
-            ├── ToolPage.jsx     The real dashboard described above
+            ├── ToolPage.jsx     Overview / Connect / Check pipeline / Review Queue / Audit Log
             ├── LoginPage.jsx    "Sign in with GitHub" (App OAuth, webhook path only)
             └── DashboardPage.jsx Same event history + policy editor, gated behind login
 ```
@@ -129,7 +187,7 @@ cd backend
 npm install
 npm start
 ```
-Starts the API on `http://localhost:4000`.
+Starts the API on `http://localhost:4000` (override with `PORT=`).
 
 **Terminal 2 — frontend:**
 ```bash
@@ -137,11 +195,13 @@ cd frontend
 npm install
 npm run dev
 ```
-Starts the site on `http://localhost:5173`. Vite proxies `/api/*` and
-`/auth/*` to the backend (`frontend/vite.config.js`) — the `/auth` proxy
-keeps the login session cookie on the same origin the frontend calls.
+Starts the site on `http://localhost:3000`. Vite proxies `/api/*` and
+`/auth/*` to `http://localhost:4000` (`frontend/vite.config.js`) — the
+`/auth` proxy keeps the login session cookie on the same origin the
+frontend calls. Running the backend on a different port? Update the
+proxy target in `vite.config.js` to match.
 
-Open `http://localhost:5173`, click **Open the tool**.
+Open `http://localhost:3000`, click **Open the tool**.
 
 ## Environment variables (`backend/.env`)
 
@@ -152,18 +212,45 @@ vars below are for the optional pieces:
 
 | Variable | Needed for |
 |---|---|
-| `OLLAMA_HOST`, `OLLAMA_MODEL` | "Generate fix" / "Suggest a fix" on `/tool` (defaults already point at local Ollama + tinyllama) |
+| `OLLAMA_HOST`, `OLLAMA_MODEL` | "Generate fix" / "Suggest a fix" on `/tool` when no user AI key is connected (defaults already point at local Ollama + `qwen2.5-coder:1.5b`) |
 | `GITHUB_PERSONAL_ACCESS_TOKEN` | Optional fallback token so `/tool` isn't rate-limited before you connect one yourself |
 | `GITHUB_APP_ID`, `GITHUB_APP_PRIVATE_KEY`, `GITHUB_APP_CLIENT_ID`, `GITHUB_APP_CLIENT_SECRET`, `GITHUB_APP_CALLBACK_URL`, `GITHUB_WEBHOOK_SECRET` | The optional GitHub App/webhook path only |
-| `ANTHROPIC_API_KEY` | The webhook path's `fixProposal.js` only (not the `/tool` TinyLlama flow) |
+| `ANTHROPIC_API_KEY` | The webhook path's `fixProposal.js` only (not the `/tool` fix-generation flow — that's the in-browser AI provider connect instead) |
 | `SESSION_SECRET` | Login session cookie signing (webhook path's `/login`) |
-| `FRONTEND_URL` | Where OAuth redirects back to after login |
+| `FRONTEND_URL` | Where OAuth redirects back to after login, and the **only origin the backend's CORS policy allows** (see Security below) |
+
+## Security notes
+
+- **No secret is ever written to disk.** GitHub/GitLab tokens and any
+  connected AI provider key live in server memory only, for the life of
+  the process — a restart clears them and the UI notices (see below),
+  not silently pretend they still work.
+- **CORS is locked to `FRONTEND_URL`** (default `http://localhost:3000`),
+  not "any origin." The personal-token connection is a single
+  process-wide value, not per-session — with a wide-open CORS policy,
+  any page open in the same browser could otherwise call this API
+  cross-origin and use it. Locking the allowed origin down closes that
+  off without affecting the Vite dev proxy (a server-side proxy isn't
+  subject to CORS at all).
+- **Stale-connection self-healing.** Because tokens are memory-only, a
+  backend restart silently drops them. The frontend re-checks connection
+  status automatically (every 30s, and instantly on any 401) instead of
+  leaving the sidebar claiming "Connected" while every real action fails.
+- **Why not bcrypt/encryption for the tokens or keys:** bcrypt (and
+  encryption generally) is for secrets you verify or decrypt later —
+  every credential this app handles (GitHub/GitLab tokens, AI provider
+  keys) has to be used in its original, plaintext form on the next API
+  call, so hashing it would just make it unusable. The actual guarantee
+  here is stronger for a single-user local tool: never persisted at all,
+  so there's nothing on disk to steal in the first place.
+- `policy.yaml` edits from the in-browser editor are YAML-parsed and
+  rejected on invalid syntax before ever being written to disk.
 
 ## Setting up the GitHub App (optional — only for the webhook auto-PR path)
 
 1. Go to **github.com/settings/apps/new**:
    - **GitHub App name**: anything unique
-   - **Homepage URL**: `http://localhost:5173`
+   - **Homepage URL**: `http://localhost:3000`
    - **Callback URL**: `http://localhost:4000/auth/github/callback` — check
      **"Request user authorization (OAuth) during installation"**
    - **Webhook URL**: a public tunnel, e.g. `npx smee-client --url https://smee.io/<channel> --target http://localhost:4000/webhooks/github`
@@ -182,7 +269,7 @@ vars below are for the optional pieces:
 ## Customizing the policy
 
 Edit `backend/policy/policy.yaml` directly, or use the in-browser editor
-under `/tool` → Activity & policy (validates YAML before saving). Restart
+under `/tool` → Audit Log (validates YAML before saving). Restart
 the backend afterward — policy is loaded once at startup.
 
 ## Production build
@@ -194,14 +281,21 @@ npm run build
 Outputs a static bundle to `frontend/dist/`. Since the app uses
 client-side routing, the static host needs an SPA fallback (serve
 `index.html` for unknown paths like `/tool`). The backend needs a real
-session store (not `express-session`'s in-memory default) and a public
-webhook URL if you deploy the GitHub App path for real.
+session store (not `express-session`'s in-memory default), `FRONTEND_URL`
+set to the real deployed frontend origin (see Security above), and a
+public webhook URL if you deploy the GitHub App path for real.
 
 ## Not built yet
 
 - **Jenkins / CircleCI / Azure DevOps / Buildkite** as additional feed
   providers (same shape as the GitHub/GitLab clients — Jenkins is the
   most-requested next one, but needs a real instance to verify against)
+- **AWS Bedrock** as an AI provider option — unlike the other four
+  (Anthropic/OpenAI/Gemini/Grok, all single-bearer-token APIs), Bedrock
+  authenticates with an AWS access key + secret + region and requires
+  SigV4 request signing, which really needs the AWS SDK to do correctly
+  rather than hand-rolled — a real feature to add properly, not a
+  same-shape extension of the current key-based providers
 - **Slack notifications** on escalation (smallest next step for the
   webhook path — post to a channel instead of only showing up in `/tool`)
 - Hand-labeled benchmark + precision/recall/F1 evaluation, and a results

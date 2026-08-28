@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import DashboardContent from "../components/DashboardContent.jsx";
 import DonutChart from "../components/DonutChart.jsx";
+import FilePathBreadcrumb from "../components/FilePathBreadcrumb.jsx";
 import { buildHunks } from "../lib/patchHunks.js";
 import {
   ShieldIcon,
@@ -19,14 +20,263 @@ import {
   AlertIcon,
   FolderIcon,
   ArrowRightIcon,
+  ChevronDownIcon,
+  XCircleIcon,
 } from "../components/Icons.jsx";
 
 const NAV = [
   { key: "overview", label: "Overview", Icon: LayersIcon },
   { key: "connect", label: "Connect", Icon: GithubIcon },
   { key: "scan", label: "Check pipeline", Icon: TerminalIcon },
-  { key: "activity", label: "Activity & policy", Icon: BookIcon },
+  { key: "review", label: "Review Queue", Icon: ShieldIcon },
+  { key: "activity", label: "Audit Log", Icon: BookIcon },
 ];
+
+function formatFeedDate(iso) {
+  const d = new Date(iso);
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${pad(d.getDate())}-${pad(d.getMonth() + 1)}-${d.getFullYear()}`;
+}
+
+// One place a trigger's "will this re-run on its own" note is rendered --
+// used on every feed/review card, not just after a fix ships, since a human
+// deciding what to do with a control-plane change needs this just as much
+// as the auto-merge path does.
+function TriggerNote({ triggerInfo }) {
+  if (!triggerInfo) return null;
+  if (triggerInfo.willAutoRun) {
+    return (
+      <p className="trigger-note">
+        This workflow runs on <code>{triggerInfo.triggers.join(", ")}</code> — a new push (or PR) re-runs it
+        automatically.
+      </p>
+    );
+  }
+  if (triggerInfo.requiresManualDispatch) {
+    return (
+      <p className="trigger-note warn">
+        This workflow only runs via <code>workflow_dispatch</code> — it won't re-run on its own once the fix is
+        pushed.{" "}
+        <a href={triggerInfo.actionsUrl} target="_blank" rel="noreferrer">
+          Run it manually from the Actions tab <ArrowRightIcon width="12" height="12" />
+        </a>
+      </p>
+    );
+  }
+  return null;
+}
+
+function RiskBadge({ risk }) {
+  if (typeof risk !== "number") return null;
+  return <span className="risk-score">risk {risk.toFixed(2)}</span>;
+}
+
+// A failed generation shouldn't be a dead end -- when it's the free local
+// model that came up empty, this is the actionable next step, not just an
+// error to read and abandon.
+function SkippedFilesNote({ skipped }) {
+  if (!skipped || skipped.length === 0) return null;
+  return (
+    <div className="skipped-files-note">
+      {skipped.map((s, i) => (
+        <p key={i}>
+          <FilePathBreadcrumb path={s.file} /> — {s.reason}
+        </p>
+      ))}
+    </div>
+  );
+}
+
+function FixErrorNote({ error, suggestOwnKey, onNavigate }) {
+  if (!error) return null;
+  if (!suggestOwnKey) return <p className="error">{error}</p>;
+  return (
+    <div className="fix-error-cta">
+      <p className="error">{error}</p>
+      <button
+        type="button"
+        className="btn btn-secondary btn-sm"
+        onClick={() => onNavigate?.("connect")}
+      >
+        Connect your own AI key <ArrowRightIcon width="12" height="12" />
+      </button>
+    </div>
+  );
+}
+
+function PatchView({ before, after }) {
+  const hunks = buildHunks(before, after);
+  if (hunks.length === 0) return null;
+  return (
+    <div className="patch-view">
+      {hunks.map((hunk, hi) => (
+        <pre className="patch-hunk" key={hi}>
+          {hunk.map((line, li) => (
+            <div className={`patch-line ${line.type}`} key={li}>
+              <span className="patch-marker">{line.type === "add" ? "+" : line.type === "remove" ? "-" : " "}</span>
+              {line.text}
+            </div>
+          ))}
+        </pre>
+      ))}
+    </div>
+  );
+}
+
+// Shared by FeedEntry (Check pipeline) and ReviewQueueCard (Review Queue) --
+// both need "generate a fix, maybe edit it, then either open a PR or (for
+// escalated ones) get a human decision", so the request/response plumbing
+// lives here once instead of twice.
+function useFixWorkflow(entry, { onAuthStale } = {}) {
+  const [generating, setGenerating] = useState(false);
+  const [fixError, setFixError] = useState(null);
+  const [suggestOwnKey, setSuggestOwnKey] = useState(false);
+  const [skipped, setSkipped] = useState(null);
+  const [fixes, setFixes] = useState(null);
+  const [eventId, setEventId] = useState(null);
+  const [editingFile, setEditingFile] = useState(null);
+  const [draft, setDraft] = useState("");
+  const [applying, setApplying] = useState(false);
+  const [applyError, setApplyError] = useState(null);
+  const [prResult, setPrResult] = useState(null);
+  const [rejecting, setRejecting] = useState(false);
+  const [rejected, setRejected] = useState(false);
+  const [copiedFile, setCopiedFile] = useState(null);
+
+  async function generateFix() {
+    setGenerating(true);
+    setFixError(null);
+    setSuggestOwnKey(false);
+    setSkipped(null);
+    try {
+      const res = await fetch("/api/pipeline/generate-fix", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          provider: entry.provider,
+          repo: entry.repo,
+          headSha: entry.run.headSha,
+          files: entry.files.map((f) => f.file),
+          failedJob: entry.failedJob,
+          logExcerpt: entry.logExcerpt,
+          verdict: entry.verdict,
+          risk: entry.risk,
+          workflowPath: entry.run.path,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        // Tokens live in memory only and don't survive a backend restart --
+        // if this is why the request just failed, re-check connection
+        // status now instead of leaving the sidebar showing "Connected"
+        // while every action 401s.
+        if (res.status === 401) {
+          onAuthStale?.();
+          throw new Error(`${data.error || "Not connected."} Your connection may have reset -- check the Connect tab.`);
+        }
+        if (data.suggestOwnKey) setSuggestOwnKey(true);
+        if (data.skipped?.length) setSkipped(data.skipped);
+        throw new Error(data.error || "Couldn't generate a fix.");
+      }
+      setFixes(data.fixes);
+      setSkipped(data.skipped?.length ? data.skipped : null);
+      setEventId(data.eventId || null);
+    } catch (e) {
+      setFixError(e.message);
+    } finally {
+      setGenerating(false);
+    }
+  }
+
+  function startEdit(f) {
+    setEditingFile(f.file);
+    setDraft(f.after);
+  }
+
+  function saveEdit(f) {
+    setFixes((prev) => prev.map((x) => (x.file === f.file ? { ...x, after: draft } : x)));
+    setEditingFile(null);
+  }
+
+  async function copyFix(f) {
+    await navigator.clipboard.writeText(f.after);
+    setCopiedFile(f.file);
+    setTimeout(() => setCopiedFile(null), 2000);
+  }
+
+  async function applyFix({ humanApproved = false } = {}) {
+    setApplying(true);
+    setApplyError(null);
+    try {
+      const res = await fetch("/api/pipeline/apply-fix", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          provider: entry.provider,
+          repo: entry.repo,
+          baseBranch: entry.defaultBranch,
+          headSha: entry.run.headSha,
+          runUrl: entry.run.url,
+          fixes: fixes.map((f) => ({ file: f.file, content: f.after })),
+          humanApproved,
+          eventId,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        if (res.status === 401) {
+          onAuthStale?.();
+          throw new Error(`${data.error || "Not connected."} Your connection may have reset -- check the Connect tab.`);
+        }
+        throw new Error(data.error || `Couldn't open the ${entry.provider === "gitlab" ? "merge" : "pull"} request.`);
+      }
+      setPrResult(data);
+    } catch (e) {
+      setApplyError(e.message);
+    } finally {
+      setApplying(false);
+    }
+  }
+
+  async function rejectFix() {
+    setRejecting(true);
+    try {
+      if (eventId) {
+        await fetch("/api/pipeline/reject-fix", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ eventId }),
+        });
+      }
+      setRejected(true);
+    } finally {
+      setRejecting(false);
+    }
+  }
+
+  return {
+    generating,
+    fixError,
+    suggestOwnKey,
+    skipped,
+    fixes,
+    editingFile,
+    draft,
+    setDraft,
+    applying,
+    applyError,
+    prResult,
+    rejecting,
+    rejected,
+    copiedFile,
+    generateFix,
+    startEdit,
+    saveEdit,
+    copyFix,
+    applyFix,
+    rejectFix,
+  };
+}
 
 function OverviewSection({ githubStatus, gitlabStatus, feed, onNavigate }) {
   const failingEntries = feed ? feed.filter((f) => f.hasFailure) : null;
@@ -199,8 +449,13 @@ function OverviewSection({ githubStatus, gitlabStatus, feed, onNavigate }) {
             Check pipelines <ArrowRightIcon />
           </button>
         )}
+        {escalated > 0 && (
+          <button className="btn btn-secondary" onClick={() => onNavigate("review")}>
+            {escalated} waiting in Review Queue
+          </button>
+        )}
         <button className="btn btn-secondary" onClick={() => onNavigate("activity")}>
-          View activity & policy
+          View Audit Log
         </button>
       </div>
     </section>
@@ -298,7 +553,120 @@ function ProviderConnectCard({ label, Icon, endpoint, placeholder, status, onSta
   );
 }
 
-function ConnectSection({ githubStatus, gitlabStatus, onGithubStatusChange, onGitlabStatusChange }) {
+const AI_PROVIDERS = [
+  { value: "anthropic", label: "Anthropic (Claude)" },
+  { value: "openai", label: "OpenAI (GPT)" },
+  { value: "gemini", label: "Google (Gemini)" },
+  { value: "grok", label: "xAI (Grok)" },
+];
+
+function AiKeyConnectCard({ status, onStatusChange }) {
+  const [provider, setProvider] = useState("anthropic");
+  const [apiKey, setApiKey] = useState("");
+  const [showKey, setShowKey] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState(null);
+
+  async function connect() {
+    if (!apiKey.trim()) {
+      setError("Paste an API key first.");
+      return;
+    }
+    setLoading(true);
+    setError(null);
+    try {
+      const res = await fetch("/api/ai/connect", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ provider, apiKey: apiKey.trim() }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Couldn't connect with that key.");
+      setApiKey("");
+      onStatusChange(data);
+    } catch (e) {
+      setError(e.message);
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  async function disconnect() {
+    setLoading(true);
+    try {
+      await fetch("/api/ai/disconnect", { method: "POST" });
+      onStatusChange({ connected: false, provider: null });
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  const providerLabel = AI_PROVIDERS.find((p) => p.value === status?.provider)?.label || status?.provider;
+
+  return (
+    <div className="provider-connect">
+      <div className="provider-connect-head">
+        <TerminalIcon width="18" height="18" />
+        <h3>AI provider</h3>
+      </div>
+
+      {status?.connected ? (
+        <div className="connect-card connected blue">
+          <span className="stat-icon connect">
+            <TerminalIcon width="16" height="16" />
+          </span>
+          <div>
+            <strong>Using {providerLabel}</strong>
+            <span>Overrides the default local model for fix generation</span>
+          </div>
+          <button className="btn btn-secondary btn-sm" onClick={disconnect} disabled={loading}>
+            <LogOutIcon width="14" height="14" /> Disconnect
+          </button>
+        </div>
+      ) : (
+        <div className="connect-card">
+          <p className="tool-empty-note" style={{ marginBottom: 10 }}>
+            Optional. By default, "Generate fix" / "Suggest a fix" run on a free local model
+            (Ollama). Paste your own key here for faster, higher-quality suggestions — it's used
+            instead of the local model until you disconnect.
+          </p>
+          <select className="ai-key-select" value={provider} onChange={(e) => setProvider(e.target.value)}>
+            {AI_PROVIDERS.map((p) => (
+              <option key={p.value} value={p.value}>
+                {p.label}
+              </option>
+            ))}
+          </select>
+          <label className="tool-field">
+            <KeyIcon width="14" height="14" />
+            <input
+              type={showKey ? "text" : "password"}
+              value={apiKey}
+              onChange={(e) => setApiKey(e.target.value)}
+              placeholder="API key"
+              spellCheck={false}
+              onKeyDown={(e) => e.key === "Enter" && connect()}
+            />
+            <button
+              type="button"
+              className="tool-field-toggle"
+              onClick={() => setShowKey((v) => !v)}
+              aria-label={showKey ? "Hide key" : "Show key"}
+            >
+              {showKey ? <EyeOffIcon width="14" height="14" /> : <EyeIcon width="14" height="14" />}
+            </button>
+          </label>
+          {error && <p className="error">{error}</p>}
+          <button className="btn btn-primary" onClick={connect} disabled={loading}>
+            {loading ? "Verifying…" : "Connect"}
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function ConnectSection({ githubStatus, gitlabStatus, onGithubStatusChange, onGitlabStatusChange, aiStatus, onAiStatusChange }) {
   return (
     <section>
       <div className="tool-section-head">
@@ -329,34 +697,10 @@ function ConnectSection({ githubStatus, gitlabStatus, onGithubStatusChange, onGi
           onStatusChange={onGitlabStatusChange}
           variant="orange"
         />
+        <AiKeyConnectCard status={aiStatus} onStatusChange={onAiStatusChange} />
       </div>
     </section>
   );
-}
-
-function PatchView({ before, after }) {
-  const hunks = buildHunks(before, after);
-  if (hunks.length === 0) return null;
-  return (
-    <div className="patch-view">
-      {hunks.map((hunk, hi) => (
-        <pre className="patch-hunk" key={hi}>
-          {hunk.map((line, li) => (
-            <div className={`patch-line ${line.type}`} key={li}>
-              <span className="patch-marker">{line.type === "add" ? "+" : line.type === "remove" ? "-" : " "}</span>
-              {line.text}
-            </div>
-          ))}
-        </pre>
-      ))}
-    </div>
-  );
-}
-
-function formatFeedDate(iso) {
-  const d = new Date(iso);
-  const pad = (n) => String(n).padStart(2, "0");
-  return `${pad(d.getDate())}-${pad(d.getMonth() + 1)}-${d.getFullYear()}`;
 }
 
 function FixedEntry({ entry }) {
@@ -386,87 +730,9 @@ function FixedEntry({ entry }) {
   );
 }
 
-function FeedEntry({ entry }) {
-  const [generating, setGenerating] = useState(false);
-  const [fixError, setFixError] = useState(null);
-  const [fixes, setFixes] = useState(null);
-  const [editingFile, setEditingFile] = useState(null);
-  const [draft, setDraft] = useState("");
-  const [applying, setApplying] = useState(false);
-  const [applyError, setApplyError] = useState(null);
-  const [prResult, setPrResult] = useState(null);
-  const [copiedFile, setCopiedFile] = useState(null);
-
+function FeedEntry({ entry, onNavigate, onAuthStale }) {
+  const wf = useFixWorkflow(entry, { onAuthStale });
   const isSafe = entry.verdict === "AUTO_MERGE_ELIGIBLE";
-
-  async function generateFix() {
-    setGenerating(true);
-    setFixError(null);
-    try {
-      const res = await fetch("/api/pipeline/generate-fix", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          provider: entry.provider,
-          repo: entry.repo,
-          headSha: entry.run.headSha,
-          files: entry.files.map((f) => f.file),
-          failedJob: entry.failedJob,
-          logExcerpt: entry.logExcerpt,
-        }),
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || "Couldn't generate a fix.");
-      setFixes(data.fixes);
-    } catch (e) {
-      setFixError(e.message);
-    } finally {
-      setGenerating(false);
-    }
-  }
-
-  function startEdit(f) {
-    setEditingFile(f.file);
-    setDraft(f.after);
-  }
-
-  function saveEdit(f) {
-    setFixes((prev) => prev.map((x) => (x.file === f.file ? { ...x, after: draft } : x)));
-    setEditingFile(null);
-  }
-
-  async function copyFix(f) {
-    await navigator.clipboard.writeText(f.after);
-    setCopiedFile(f.file);
-    setTimeout(() => setCopiedFile(null), 2000);
-  }
-
-  async function applyFix() {
-    setApplying(true);
-    setApplyError(null);
-    try {
-      const res = await fetch("/api/pipeline/apply-fix", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          provider: entry.provider,
-          repo: entry.repo,
-          baseBranch: entry.defaultBranch,
-          headSha: entry.run.headSha,
-          runUrl: entry.run.url,
-          fixes: fixes.map((f) => ({ file: f.file, content: f.after })),
-        }),
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || `Couldn't open the ${entry.provider === "gitlab" ? "merge" : "pull"} request.`);
-      setPrResult(data);
-    } catch (e) {
-      setApplyError(e.message);
-    } finally {
-      setApplying(false);
-    }
-  }
-
   const requestNoun = entry.provider === "gitlab" ? "MR" : "PR";
   const providerLabel = entry.provider === "gitlab" ? "GitLab" : "GitHub";
 
@@ -476,6 +742,7 @@ function FeedEntry({ entry }) {
         <span className="feed-date">{formatFeedDate(entry.run.createdAt)}</span>
         <span className={`feed-provider ${entry.provider}`}>{providerLabel}</span>
         <span className="feed-repo">{entry.repo}</span>
+        <RiskBadge risk={entry.risk} />
         <a className="run-link" href={entry.run.url} target="_blank" rel="noreferrer">
           View run <ArrowRightIcon width="12" height="12" />
         </a>
@@ -495,7 +762,7 @@ function FeedEntry({ entry }) {
       <div className="file-verdicts">
         {entry.files.map((f, i) => (
           <div className="file-verdict-row" key={f.file + i}>
-            <span className="file-path">{f.file}</span>
+            <FilePathBreadcrumb path={f.file} />
             <span className={`tag ${f.plane === "data-plane" ? "tag-safe" : "tag-risky"}`}>{f.plane}</span>
           </div>
         ))}
@@ -506,35 +773,37 @@ function FeedEntry({ entry }) {
           ? "Low risk — data-plane only. GuardRail-CI can self-heal this: generate a fix and open the PR itself."
           : "High risk — control-plane file involved. GuardRail-CI will suggest a fix, but a human must review and apply it — no auto-PR."}
       </div>
+      <TriggerNote triggerInfo={entry.triggerInfo} />
 
-      {!fixes && (
-        <button className="btn btn-secondary btn-sm" onClick={generateFix} disabled={generating}>
-          {generating ? "Generating…" : isSafe ? "Generate fix" : "Suggest a fix"}
+      {!wf.fixes && (
+        <button className="btn btn-secondary btn-sm" onClick={wf.generateFix} disabled={wf.generating}>
+          {wf.generating ? "Generating…" : isSafe ? "Generate fix" : "Suggest a fix"}
         </button>
       )}
-      {fixError && <p className="error">{fixError}</p>}
+      <SkippedFilesNote skipped={wf.skipped} />
+      <FixErrorNote error={wf.fixError} suggestOwnKey={wf.suggestOwnKey} onNavigate={onNavigate} />
 
-      {fixes && !prResult && (
+      {wf.fixes && !wf.prResult && (
         <div className="fix-review">
-          {fixes.map((f) => (
+          {wf.fixes.map((f) => (
             <div className="fix-card" key={f.file}>
               <div className="fix-card-head">
-                <span>{f.file}</span>
-                {editingFile !== f.file && (
-                  <button type="button" className="fix-edit-btn" onClick={() => startEdit(f)}>
+                <FilePathBreadcrumb path={f.file} />
+                {wf.editingFile !== f.file && (
+                  <button type="button" className="fix-edit-btn" onClick={() => wf.startEdit(f)}>
                     Edit
                   </button>
                 )}
               </div>
 
-              {editingFile === f.file ? (
+              {wf.editingFile === f.file ? (
                 <div className="fix-edit-box">
-                  <textarea value={draft} onChange={(e) => setDraft(e.target.value)} spellCheck={false} />
+                  <textarea value={wf.draft} onChange={(e) => wf.setDraft(e.target.value)} spellCheck={false} />
                   <div className="fix-edit-actions">
-                    <button type="button" className="btn btn-secondary btn-sm" onClick={() => setEditingFile(null)}>
+                    <button type="button" className="btn btn-secondary btn-sm" onClick={() => wf.startEdit({ file: null })}>
                       Cancel
                     </button>
-                    <button type="button" className="btn btn-primary btn-sm" onClick={() => saveEdit(f)}>
+                    <button type="button" className="btn btn-primary btn-sm" onClick={() => wf.saveEdit(f)}>
                       Save edit
                     </button>
                   </div>
@@ -543,36 +812,39 @@ function FeedEntry({ entry }) {
                 <PatchView before={f.before} after={f.after} />
               )}
 
-              {!isSafe && editingFile !== f.file && (
-                <button type="button" className="btn btn-secondary btn-sm fix-copy-btn" onClick={() => copyFix(f)}>
-                  {copiedFile === f.file ? "Copied" : "Copy suggested code"}
+              {!isSafe && wf.editingFile !== f.file && (
+                <button type="button" className="btn btn-secondary btn-sm fix-copy-btn" onClick={() => wf.copyFix(f)}>
+                  {wf.copiedFile === f.file ? "Copied" : "Copy suggested code"}
                 </button>
               )}
             </div>
           ))}
 
           {isSafe ? (
-            <button className="btn btn-primary" onClick={applyFix} disabled={applying}>
-              {applying ? `Opening ${requestNoun}…` : `Open ${requestNoun} with this fix`}
+            <button className="btn btn-primary" onClick={() => wf.applyFix({ humanApproved: false })} disabled={wf.applying}>
+              {wf.applying ? `Opening ${requestNoun}…` : `Open ${requestNoun} with this fix`}
             </button>
           ) : (
             <p className="tool-empty-note">
-              This touches a control-plane file — apply it yourself after review. GuardRail-CI won't
-              open a {requestNoun} automatically here.
+              This touches a control-plane file — apply it yourself after review, or{" "}
+              <a href="#" onClick={(e) => { e.preventDefault(); onNavigate("review"); }}>
+                approve or reject it in the Review Queue
+              </a>
+              . GuardRail-CI won't open a {requestNoun} automatically here.
             </p>
           )}
-          {applyError && <p className="error">{applyError}</p>}
+          {wf.applyError && <p className="error">{wf.applyError}</p>}
         </div>
       )}
 
-      {prResult && (
+      {wf.prResult && (
         <div className="verdict-card safe">
           <h3>
             <CheckCircleIcon /> {entry.provider === "gitlab" ? "Merge request" : "Draft PR"} opened
           </h3>
           <p>
-            {prResult.filesChanged.length} file{prResult.filesChanged.length === 1 ? "" : "s"} changed.{" "}
-            <a href={prResult.prUrl} target="_blank" rel="noreferrer">
+            {wf.prResult.filesChanged.length} file{wf.prResult.filesChanged.length === 1 ? "" : "s"} changed.{" "}
+            <a href={wf.prResult.prUrl} target="_blank" rel="noreferrer">
               Review it on {providerLabel} <ArrowRightIcon width="13" height="13" />
             </a>
           </p>
@@ -582,7 +854,175 @@ function FeedEntry({ entry }) {
   );
 }
 
-function ScanSection({ connected, feed, loading, error, onRefresh }) {
+function ReviewQueueCard({ entry, onAuthStale, onNavigate }) {
+  const wf = useFixWorkflow(entry, { onAuthStale });
+  const [expanded, setExpanded] = useState(false);
+  const providerLabel = entry.provider === "gitlab" ? "GitLab" : "GitHub";
+  const requestNoun = entry.provider === "gitlab" ? "MR" : "MR";
+  const controlFiles = entry.files.filter((f) => f.plane === "control-plane");
+  const title = controlFiles.length === 1 ? `Review ${controlFiles[0].file.split("/").pop()}` : `Review ${controlFiles.length} control-plane files`;
+
+  return (
+    <div className="review-card">
+      <button type="button" className="review-card-head" onClick={() => setExpanded((v) => !v)}>
+        <ChevronDownIcon width="16" height="16" style={{ transform: expanded ? "rotate(180deg)" : "none" }} />
+        <div className="review-card-title">
+          <strong>{title}</strong>
+          <span>
+            {entry.repo} · {providerLabel}
+          </span>
+        </div>
+        <RiskBadge risk={entry.risk} />
+        {wf.prResult && <span className="tag tag-safe">approved</span>}
+        {wf.rejected && <span className="tag tag-risky">rejected</span>}
+      </button>
+
+      {expanded && (
+        <div className="review-card-body">
+          <div className="review-card-reason">
+            <span className="lbl-mono">Risk reason</span>
+            <p>
+              {controlFiles.map((f) => f.matchedRule || "no explicit rule matched -- defaulted to control-plane").join(", ")}
+            </p>
+          </div>
+
+          <div className="file-verdicts">
+            {entry.files.map((f, i) => (
+              <div className="file-verdict-row" key={f.file + i}>
+                <FilePathBreadcrumb path={f.file} />
+                <span className={`tag ${f.plane === "data-plane" ? "tag-safe" : "tag-risky"}`}>{f.plane}</span>
+              </div>
+            ))}
+          </div>
+
+          <TriggerNote triggerInfo={entry.triggerInfo} />
+
+          {!wf.fixes && !wf.rejected && (
+            <button className="btn btn-secondary btn-sm" onClick={wf.generateFix} disabled={wf.generating}>
+              {wf.generating ? "Generating…" : "Generate suggested fix"}
+            </button>
+          )}
+          <SkippedFilesNote skipped={wf.skipped} />
+          <FixErrorNote error={wf.fixError} suggestOwnKey={wf.suggestOwnKey} onNavigate={onNavigate} />
+
+          {wf.fixes && !wf.prResult && !wf.rejected && (
+            <div className="fix-review">
+              {wf.fixes.map((f) => (
+                <div className="fix-card" key={f.file}>
+                  <div className="fix-card-head">
+                    <FilePathBreadcrumb path={f.file} />
+                    {wf.editingFile !== f.file && (
+                      <button type="button" className="fix-edit-btn" onClick={() => wf.startEdit(f)}>
+                        Edit
+                      </button>
+                    )}
+                  </div>
+                  {wf.editingFile === f.file ? (
+                    <div className="fix-edit-box">
+                      <textarea value={wf.draft} onChange={(e) => wf.setDraft(e.target.value)} spellCheck={false} />
+                      <div className="fix-edit-actions">
+                        <button type="button" className="btn btn-secondary btn-sm" onClick={() => wf.startEdit({ file: null })}>
+                          Cancel
+                        </button>
+                        <button type="button" className="btn btn-primary btn-sm" onClick={() => wf.saveEdit(f)}>
+                          Save edit
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <PatchView before={f.before} after={f.after} />
+                  )}
+                </div>
+              ))}
+
+              <div className="review-actions">
+                <button className="btn btn-primary" onClick={() => wf.applyFix({ humanApproved: true })} disabled={wf.applying}>
+                  <CheckCircleIcon width="14" height="14" />
+                  {wf.applying ? `Opening ${requestNoun}…` : `Approve & open ${requestNoun}`}
+                </button>
+                <button className="btn btn-secondary" onClick={wf.rejectFix} disabled={wf.rejecting}>
+                  <XCircleIcon width="14" height="14" />
+                  {wf.rejecting ? "Rejecting…" : "Reject"}
+                </button>
+              </div>
+              {wf.applyError && <p className="error">{wf.applyError}</p>}
+            </div>
+          )}
+
+          {wf.prResult && (
+            <div className="verdict-card safe">
+              <h3>
+                <CheckCircleIcon /> Approved — {entry.provider === "gitlab" ? "merge request" : "pull request"} opened
+              </h3>
+              <p>
+                <a href={wf.prResult.prUrl} target="_blank" rel="noreferrer">
+                  Review it on {providerLabel} <ArrowRightIcon width="13" height="13" />
+                </a>
+              </p>
+            </div>
+          )}
+
+          {wf.rejected && (
+            <div className="verdict-card risky">
+              <h3>
+                <XCircleIcon /> Rejected
+              </h3>
+              <p>This suggestion won't be applied. It's recorded in the Audit Log.</p>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function ReviewQueueSection({ connected, feed, onAuthStale, onNavigate }) {
+  if (!connected) {
+    return (
+      <section>
+        <div className="tool-section-head">
+          <h1>Review Queue</h1>
+        </div>
+        <p className="section-sub">Connect GitHub or GitLab first to see what's waiting for review.</p>
+      </section>
+    );
+  }
+
+  const escalated = feed ? feed.filter((e) => e.hasFailure && e.verdict === "ESCALATE_TO_HUMAN") : null;
+
+  return (
+    <section>
+      <div className="tool-section-head">
+        <h1>Review Queue</h1>
+        <p className="section-sub">
+          These fixes were flagged control-plane by policy.yaml. They will not ship until you
+          approve them here — GuardRail-CI never auto-merges a control-plane change.
+        </p>
+      </div>
+
+      {escalated && escalated.length === 0 && (
+        <div className="verdict-card safe">
+          <h3>
+            <CheckCircleIcon /> Nothing waiting
+          </h3>
+          <p>No control-plane changes are currently flagged for review.</p>
+        </div>
+      )}
+
+      {escalated && escalated.length > 0 && (
+        <div className="review-queue-list">
+          {escalated.map((entry) => (
+            <ReviewQueueCard entry={entry} onAuthStale={onAuthStale} onNavigate={onNavigate} key={`${entry.provider}-${entry.repo}-${entry.run.id}`} />
+          ))}
+        </div>
+      )}
+
+      {!escalated && <p className="tool-empty-note">Checking…</p>}
+    </section>
+  );
+}
+
+function ScanSection({ connected, feed, loading, error, onRefresh, onNavigate, onAuthStale }) {
   if (!connected) {
     return (
       <section>
@@ -626,7 +1066,7 @@ function ScanSection({ connected, feed, loading, error, onRefresh }) {
         <div className="pipeline-feed">
           {feed.map((entry) =>
             entry.hasFailure ? (
-              <FeedEntry entry={entry} key={`${entry.provider}-${entry.repo}-${entry.run.id}`} />
+              <FeedEntry entry={entry} onNavigate={onNavigate} onAuthStale={onAuthStale} key={`${entry.provider}-${entry.repo}-${entry.run.id}`} />
             ) : (
               <FixedEntry entry={entry} key={`${entry.provider}-${entry.repo}-${entry.fixedRun.id}`} />
             )
@@ -641,11 +1081,17 @@ export default function ToolPage() {
   const [section, setSection] = useState("overview");
   const [githubStatus, setGithubStatus] = useState(null);
   const [gitlabStatus, setGitlabStatus] = useState(null);
+  const [aiStatus, setAiStatus] = useState(null);
   const [feed, setFeed] = useState(null);
   const [feedLoading, setFeedLoading] = useState(false);
   const [feedError, setFeedError] = useState(null);
 
-  useEffect(() => {
+  // Tokens live in memory only (never written to disk) -- a backend
+  // restart silently drops them. Without this, the sidebar keeps showing
+  // "Connected" from whatever it fetched on page load even after that
+  // happens, and every action fails with a confusing "Connect first"
+  // despite the UI insisting you're already connected.
+  function refreshConnections() {
     fetch("/api/github/status")
       .then((r) => r.json())
       .then(setGithubStatus)
@@ -654,6 +1100,15 @@ export default function ToolPage() {
       .then((r) => r.json())
       .then(setGitlabStatus)
       .catch(() => setGitlabStatus({ connected: false }));
+  }
+
+  useEffect(() => {
+    refreshConnections();
+    fetch("/api/ai/status")
+      .then((r) => r.json())
+      .then(setAiStatus)
+      .catch(() => setAiStatus({ connected: false, provider: null }));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const anyConnected = githubStatus?.connected || gitlabStatus?.connected;
@@ -668,7 +1123,10 @@ export default function ToolPage() {
     try {
       const res = await fetch("/api/pipeline/feed");
       const data = await res.json();
-      if (!res.ok) throw new Error(data.error || "Couldn't check your repositories.");
+      if (!res.ok) {
+        if (res.status === 401) refreshConnections();
+        throw new Error(data.error || "Couldn't check your repositories.");
+      }
       setFeed(data.feed);
     } catch (e) {
       if (!silent) setFeedError(e.message);
@@ -678,11 +1136,17 @@ export default function ToolPage() {
   }
 
   // Polls in the background so a pipeline that fails (or gets fixed) shows
-  // up on its own -- no manual "Refresh" needed to notice it.
+  // up on its own -- no manual "Refresh" needed to notice it. Also keeps
+  // the connection status honest: if the backend restarted and forgot the
+  // token, this notices within 30s instead of leaving the sidebar stale
+  // indefinitely.
   useEffect(() => {
     if (!anyConnected) return;
     loadFeed();
-    const id = setInterval(() => loadFeed(true), 30000);
+    const id = setInterval(() => {
+      loadFeed(true);
+      refreshConnections();
+    }, 30000);
     return () => clearInterval(id);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [anyConnected]);
@@ -738,22 +1202,43 @@ export default function ToolPage() {
         </div>
       </aside>
 
+      {/*
+        Every section stays mounted all the time and is only hidden with
+        CSS -- switching tabs used to unmount whichever section you left,
+        which threw away any fix a FeedEntry/ReviewQueueCard had already
+        generated (or applied) the moment you looked at another tab.
+      */}
       <main className="tool-main">
-        {section === "overview" && (
+        <div style={{ display: section === "overview" ? "block" : "none" }}>
           <OverviewSection githubStatus={githubStatus} gitlabStatus={gitlabStatus} feed={feed} onNavigate={setSection} />
-        )}
-        {section === "connect" && (
+        </div>
+        <div style={{ display: section === "connect" ? "block" : "none" }}>
           <ConnectSection
             githubStatus={githubStatus}
             gitlabStatus={gitlabStatus}
             onGithubStatusChange={setGithubStatus}
             onGitlabStatusChange={setGitlabStatus}
+            aiStatus={aiStatus}
+            onAiStatusChange={setAiStatus}
           />
-        )}
-        {section === "scan" && (
-          <ScanSection connected={anyConnected} feed={feed} loading={feedLoading} error={feedError} onRefresh={loadFeed} />
-        )}
-        {section === "activity" && <DashboardContent />}
+        </div>
+        <div style={{ display: section === "scan" ? "block" : "none" }}>
+          <ScanSection
+            connected={anyConnected}
+            feed={feed}
+            loading={feedLoading}
+            error={feedError}
+            onRefresh={loadFeed}
+            onNavigate={setSection}
+            onAuthStale={refreshConnections}
+          />
+        </div>
+        <div style={{ display: section === "review" ? "block" : "none" }}>
+          <ReviewQueueSection connected={anyConnected} feed={feed} onAuthStale={refreshConnections} onNavigate={setSection} />
+        </div>
+        <div style={{ display: section === "activity" ? "block" : "none" }}>
+          <DashboardContent connected={anyConnected} />
+        </div>
       </main>
     </div>
   );
